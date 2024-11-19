@@ -9,7 +9,7 @@ loginpassword=""
 
 
 ######################
-# funcntion description: sshcmd cmd testmathineip [password] [user]
+# function description: sshcmd cmd testmathineip [password] [user]
 # Globals:
 # Arguments:user:root password:default huawei
 # Returns:13: it means can not connect the mathine or password is wrong
@@ -57,7 +57,7 @@ function sshcmd_comm()
 				send "yes\r"
 
 			}
-            ## already has public key in ~/.ssh/known_hots
+            ## already has public key in ~/.ssh/known_hosts
             -re "\[P|p]assword:" {
                 send "${password}\r"
                 }
@@ -68,7 +68,7 @@ function sshcmd_comm()
 				exit 13
         		}
 
-			## Do not need input password. Becauese of ssh
+			## Do not need input password. Because of ssh
 			eof {
 				catch wait result
 				#send_user  [lindex \${result} 3]
@@ -152,7 +152,7 @@ function delete_known_hosts()
 }
 
 ######################
-# display uasge
+# display usage
 # Globals:
 # Arguments:
 # Returns:

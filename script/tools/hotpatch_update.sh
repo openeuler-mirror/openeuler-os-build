@@ -2,7 +2,7 @@
 # --------------------------------------------------------------------------------------------------------------------
 # Author: 
 # Copyright Huawei Technologies Co., Ltd. 2010-2018. All rights reserved.
-# Decription: Create an UPDATE directory to add, delete, update, check and publish package binaries
+# Description: Create an UPDATE directory to add, delete, update, check and publish package binaries
 # --------------------------------------------------------------------------------------------------------------------
 
 

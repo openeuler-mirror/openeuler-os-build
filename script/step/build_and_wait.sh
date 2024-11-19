@@ -43,6 +43,6 @@ function build_and_wait()
     if [ "${result}" -ne 0 ]; then
         log_error "Failed on obs_build"
     else
-        log_info "Suessessful on obs_build"
+        log_info "Successful on obs_build"
     fi
 }
