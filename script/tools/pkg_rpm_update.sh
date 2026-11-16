@@ -18,8 +18,11 @@
 
 REPO_JOBS=3	# 元数据并行 arch 数：三个 arch 正好一波，workers 由目标机核数分摊
 COPY_JOBS=4	# 下载/上传并行任务数
+
 SCP_TIMEOUT="${SCP_TIMEOUT:-3600}"
 case "${SCP_TIMEOUT}" in ''|0|*[!0-9]*) SCP_TIMEOUT=3600 ;; esac
+# 发布端 rsync 的 -e 参数
+RSYNC_SSH_OPT="-o BatchMode=yes -o StrictHostKeyChecking=yes -o LogLevel=ERROR -o ConnectTimeout=10"
 
 # [PROF] 打点：步骤/ssh/scp 耗时与退出汇总
 PROF="${PROF:-0}"		# 默认关闭
@@ -178,6 +181,7 @@ function ssh_cmd() {
 			exit 1
 		fi
 	fi
+	return ${rc}
 }
 
 # update repo data
@@ -738,86 +742,194 @@ function del_pkg_rpm() {
 		rm -f pkglist
 	fi
 }
-trap prof_summary EXIT
+# 备份一个架构的 rpm 到 backup_path
+# 返回 0 备份成功；1 备份失败；2 该架构没有 rpm
+function backup_arch() {
+	local arch=$1 n
+	n=$(ssh_cmd ${source_ip} "ls ${update_path}/${arch}/Packages/*.rpm 2>/dev/null | wc -l")
+	[ "${n:-0}" -gt 0 ] || return 2
+	ssh_cmd ${source_ip} "cp -lrf ${update_path}/${arch}/Packages/*.rpm ${backup_path}/${arch}/Packages/" || return 1
+}
+
+function relay_arch(){
+	local arch=$1
+	shift
+	local -a files=("$@")
+	local f
+	rm -rf "${arch}" && mkdir -p "${arch}"
+	echo "[INFO] ${arch}: 开始 pull+push"
+	if [ ${#files[@]} -eq 0 ];then
+		if ! scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${update_path}/${arch}/Packages/*.rpm ./${arch}/;then
+			echo "error: relay pull ${arch} failed."
+			return 1
+		fi
+	else
+		for f in "${files[@]}"
+		do
+			if ! scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${update_path}/${arch}/Packages/${f} ./${arch}/;then
+				echo "error: relay pull ${arch} failed."
+				return 1
+			fi
+		done
+	fi
+	if ! scp -i ${ssh_key} ${ssh_str} ./${arch}/*.rpm root@${release_ip}:${release_path}/${arch}/Packages/;then
+		echo "error: relay push ${arch} failed."
+		return 1
+	fi
+	echo "[INFO] ${arch}: scp 同步成功"
+}
+
+# 发布一个架构：源端备份后同步到发布端，直拉失败回退 scp 中转
+# 参数：arch [rpm 文件名...]；不传文件名表示该架构全部 rpm
+# 返回：0 成功；1 失败；2 该架构没有 rpm（仅全量模式）
+function release_arch(){
+	local arch=$1
+	shift
+	local -a files=("$@")
+	local -a srcs=()
+	local f
+	if [ ${#files[@]} -eq 0 ];then
+		local backup_rc
+		backup_arch "${arch}"
+		backup_rc=$?
+		[ ${backup_rc} -eq 2 ] && return 2
+		if [ ${backup_rc} -ne 0 ];then
+			echo "error: ${arch}: 备份 ${update_path}/${arch}/Packages 到 ${backup_path}/${arch}/Packages 失败"
+			return 1
+		fi
+		srcs=("${update_path}/${arch}/Packages/")
+	else
+		for f in "${files[@]}"
+		do
+			srcs+=("${update_path}/${arch}/Packages/${f}")
+		done
+		ssh_cmd ${source_ip} "cp -lrf ${srcs[*]} ${backup_path}/${arch}/Packages/" || return 1
+	fi
+	if [ "${USE_PULL}" = "1" ];then
+		local -a remote=()
+		for f in "${srcs[@]}"
+		do
+			remote+=("root@${source_ip}:${f}")
+		done
+		if ssh_release ${release_ip} "timeout ${SCP_TIMEOUT} rsync -av --partial -e 'ssh ${RSYNC_SSH_OPT}' ${remote[*]} ${release_path}/${arch}/Packages/";then
+			echo "[INFO] ${arch}: rsync 同步成功"
+			return 0
+		fi
+		echo "[WARN] ${arch}: 发布端直拉失败，改用 scp 中转"
+		USE_PULL=0
+	fi
+	relay_arch ${arch} "${files[@]}"
+}
+
+function ssh_release(){
+	local ip=$1; shift
+	local aopt=""
+	[ -n "${SSH_AUTH_SOCK}" ] && aopt="-A"
+	ssh ${aopt} -i ${ssh_key} ${ssh_str} root@${ip} "$*"
+}
+
+# 发布端经 ssh-agent 拉取源端 rpm
+AGENT_OWNED_PID=""
+function cleanup_agent(){
+	[ -n "${AGENT_OWNED_PID}" ] && kill "${AGENT_OWNED_PID}" 2>/dev/null
+	AGENT_OWNED_PID=""
+}
+function ensure_agent(){
+	if [ -n "${SSH_AUTH_SOCK}" ] && ssh-add -l >/dev/null 2>&1;then
+		return 0
+	fi
+	command -v ssh-agent >/dev/null 2>&1 || return 1
+	unset SSH_AUTH_SOCK SSH_AGENT_PID
+	eval "$(ssh-agent -s)" >/dev/null 2>&1 || return 1
+	AGENT_OWNED_PID="${SSH_AGENT_PID}"
+	ssh-add "${ssh_key}" </dev/null >/dev/null 2>&1 || { cleanup_agent; return 1; }
+	return 0
+}
+trap 'cleanup_agent; prof_summary' EXIT
 
 # Publish all packages binaries
 function release_rpm(){
-	cmd="if [ ! -d ${update_path} ];then echo \"error: ${update_path} is not exist，请先用 action=create 对同一 update_dir 建目录.\" && exit 1;fi"
+	local cmd="if [ ! -d ${update_path} ];then echo \"error: ${update_path} is not exist，请先确认该 update_dir 已经 create 成功.\" && exit 1;fi"
 	ssh_cmd ${source_ip} "${cmd}"
-	
+
 	cmd="if [ ! -d ${backup_path} ];then mkdir -p ${backup_path}/aarch64/Packages ${backup_path}/x86_64/Packages ${backup_path}/source/Packages;fi"
 	ssh_cmd ${source_ip} "${cmd}"
-	
+
 	cmd="if [ ! -d ${release_path} ];then mkdir -p ${release_path}/aarch64/Packages ${release_path}/x86_64/Packages ${release_path}/source/Packages;fi"
 	ssh_cmd ${release_ip} "${cmd}"
 
-	if [[ "x${pkglist[@]}" == "x" ]];then
+	local arch rc released=0
+	USE_PULL=0
+	ensure_agent && USE_PULL=1
+	if [ -z "${pkglist[*]}" ];then
 		echo "start release ${update_path} directory all rpms file."
 		for arch in ${arch_list[@]}
 		do
-			rm -rf ${arch} && mkdir ${arch}
-			# backup rpm
-			cmd="cp -rf ${update_path}/${arch}/Packages/*.rpm ${backup_path}/${arch}/Packages/"
-			ssh_cmd ${source_ip} "${cmd}"
-
-			# release rpm
-			scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${update_path}/${arch}/Packages/*.rpm ./${arch}/ || return 1
-			scp -i ${ssh_key} ${ssh_str} ./${arch}/*.rpm root@${release_ip}:${release_path}/${arch}/Packages/ || return 1
-			rm -rf ${arch}
-		done
-		echo "release all rpms succeed."
-	else
-		flag=0
-		rm -f ${csv_file_name} pkglist 
-		scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${pkglist_file_path} ${work_path} || return 1
-		pkglist_file_content=$(cat pkglist)
-		scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${csv_file_path} ${work_path} || return 1
-		rm -rf ${arch_list[@]} && mkdir ${arch_list[@]}
-		for pkg in ${pkglist[@]}
-		do
-			if [[ ! ${pkglist_file_content[@]} =~ ${pkg} ]];then
-				echo "warning: not find package:${pkg} in ${update_path} directory."
+			release_arch ${arch}
+			rc=$?
+			if [ ${rc} -eq 2 ];then
+				echo "[INFO] ${arch} 目录下没有 rpm，跳过"
 				continue
 			fi
-			rpms=$(grep "^${pkg}," ${csv_file_name} | awk -F',' '{print $NF}')
-			for name in ${rpms[@]}
-			do
-				cmd="find ${update_path} -name ${name}"
-				result=$(ssh_cmd ${source_ip} "${cmd}")
-				if [ ! -z "${result}" ];then
-					flag=1
-					for res in ${result[@]}
-					do
-						for arch in ${arch_list[@]}
-						do
-							if [[ ${res} =~ "${update_dir}/${arch}" ]];then
-								scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${res} ./${arch}/ || return 1
-								break
-							fi
-						done
-					done
-				else
-					echo "warning: not find ${name} in ${update_path} directory."
-				fi
-			done
+			[ ${rc} -eq 0 ] || return 1
+			released=$(( released + 1 ))
 		done
-		rm -f ${csv_file_name}
-		if [ ${flag} -eq 0 ];then
-			echo "warning: nothing to release."
-			exit 1
+		if [ ${released} -eq 0 ];then
+			echo "[WARNING] ${update_path} 目录里没有任何 rpm，跳过"
+		else
+			echo "release all rpms succeed."
 		fi
-		echo "start release ${update_path} directory package:${pkglist[@]}"
-		ls ${arch_list[@]}
-		for arch in ${arch_list[@]}
-		do
-			# backup rpm
-			scp -i ${ssh_key} ${ssh_str} ./${arch}/*.rpm root@${source_ip}:${backup_path}/${arch}/Packages/ || return 1
-			# release some package rpms
-			scp -i ${ssh_key} ${ssh_str} ./${arch}/*.rpm root@${release_ip}:${release_path}/${arch}/Packages/ || return 1
-			rm -rf ${arch}
-		done
-		echo "release some packages rpms succeed."
+		return 0
 	fi
+
+	# 指定包发布
+	local expr="" res pkg name
+	local -a all_names=() found=() names=()
+	rm -f ${csv_file_name} pkglist
+	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${pkglist_file_path} ${work_path} || return 1
+	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${csv_file_path} ${work_path} || return 1
+	for pkg in ${pkglist[@]}
+	do
+		if ! grep -qxF "${pkg}" pkglist;then
+			echo "warning: not find package:${pkg} in ${update_path} directory."
+			continue
+		fi
+		for name in $(grep "^${pkg}," ${csv_file_name} | awk -F',' '{print $NF}')
+		do
+			all_names+=("${name}")
+		done
+	done
+	expr=$(build_find_expr ${all_names[@]}) || return 1
+	if [ -n "${expr}" ];then
+		while read -r res
+		do
+			[ -n "${res}" ] && found+=("${res}")
+		done <<< "$(ssh_cmd ${source_ip} "find ${update_path} -maxdepth 3 \\( ${expr} \\) -print")"
+	fi
+	local n_exp n_found
+	n_exp=$(printf '%s\n' "${all_names[@]}" | sed '/^$/d' | sort -u | wc -l)
+	n_found=$(printf '%s\n' "${found[@]}" | awk -F'/' 'NF{print $NF}' | sort -u | wc -l)
+	if [ "${n_found:-0}" -lt "${n_exp:-0}" ];then
+		echo "warning: 期望发布 ${n_exp} 个 rpm，实际在 ${update_path} 找到 ${n_found} 个，缺失的不会发布。"
+	fi
+	rm -f ${csv_file_name}
+	if [ ${#found[@]} -eq 0 ];then
+		echo "warning: nothing to release."
+		exit 1
+	fi
+	echo "start release ${update_path} directory package:${pkglist[@]}"
+	for arch in ${arch_list[@]}
+	do
+		names=()
+		for res in "${found[@]}"
+		do
+			case "${res}" in */${arch}/Packages/*) names+=("${res##*/}") ;; esac
+		done
+		[ ${#names[@]} -eq 0 ] && continue
+		release_arch ${arch} "${names[@]}" || return 1
+	done
+	rm -rf ${arch_list[@]}
+	echo "release some packages rpms succeed."
 }
 
 
