@@ -16,6 +16,130 @@
 #    Usage: bash pkg_rpm_update.sh "release" <project> <update_dir> <source_ip> <release_ip> <ssh_key> <pkglist>
 # --------------------------------------------------------------------------------------------------------------------
 
+# [PROF] 打点：步骤/ssh/scp 耗时与退出汇总
+PROF="${PROF:-0}"		# 默认关闭
+PROF_LOG="${PROF_LOG:-${TMPDIR:-/tmp}/pkg_rpm_update.prof.log.$$}"
+PROF_SLOW_MS="${PROF_SLOW_MS:-3000}"
+case "${PROF_SLOW_MS}" in
+	''|*[!0-9]*) PROF_SLOW_MS=3000 ;;
+esac
+[ ${#PROF_SLOW_MS} -le 9 ] || PROF_SLOW_MS=3000
+PROF_TMP=""		# 本次运行的明细文件
+PROF_T0=""		# 整轮开始时刻
+PROF_CUR=""		# 当前步骤名
+PROF_CUR_T0=""		# 当前步骤开始时刻
+
+# must_step <函数名> [参数...]：执行并记录耗时，失败则退出
+function must_step() {
+	local name=$1 rc t0 dur prev_cur prev_t0
+	shift
+	if [ "${PROF}" = "1" ] && [ -n "${PROF_TMP}" ];then
+		prev_cur="${PROF_CUR}"
+		prev_t0="${PROF_CUR_T0}"
+		t0=$(now_ms)
+		PROF_CUR="${name}"
+		PROF_CUR_T0=${t0}
+		log_ts ">>> BEGIN  ${name}"
+		"${name}" "$@"
+		rc=$?
+		dur=$(( $(now_ms) - t0 ))
+		prof_rec "STEP" "${name}" "${dur}" "-"
+		log_ts "<<< END    ${name}  耗时 $(fmt_ms ${dur})"
+		PROF_CUR="${prev_cur}"
+		PROF_CUR_T0="${prev_t0}"
+	else
+		"${name}" "$@"
+		rc=$?
+	fi
+	if [ ${rc} -ne 0 ];then
+		echo "error: 步骤 ${name} 失败(rc=${rc})，终止本轮构建"
+		exit ${rc}
+	fi
+}
+
+function now_ms() { date +%s%3N; }
+function fmt_ms() {
+	local v=$1
+	case "${v}" in
+		''|*[!0-9]*) v=0 ;;	# 非数字一律显示 0
+	esac
+	printf '%d.%03ds' $(( v / 1000 )) $(( v % 1000 ))
+}
+function log_ts() { [ "${PROF}" = "1" ] && printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S.%3N')" "$*" >&2; }
+
+# 追加一条记录：<类型>\t<名字>\t<耗时ms>\t<明细>
+function prof_rec() {
+	[ "${PROF}" = "1" ] && [ -n "${PROF_TMP}" ] && printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >> "${PROF_TMP}" 2>/dev/null
+	return 0
+}
+
+# 打点初始化
+function prof_init() {
+	[ "${PROF}" = "1" ] || return 0
+	PROF_T0=$(now_ms 2>/dev/null)
+	case "${PROF_T0}" in	# 非 GNU date 的 %3N 输出非数字，关掉打点
+		''|*[!0-9]*)
+			echo "[prof] 警告: date +%s%3N 不可用，本次运行关闭打点" >&2
+			PROF=0
+			return 0
+			;;
+	esac
+	PROF_TMP=$(mktemp "${TMPDIR:-/tmp}/pkg_rpm_update.prof.XXXXXX" 2>/dev/null)
+	if [ -z "${PROF_TMP}" ];then
+		echo "[prof] 警告: 无法创建临时明细文件，本次运行关闭打点" >&2
+		PROF=0
+	fi
+}
+
+# 退出汇总
+function prof_summary() {
+	[ "${PROF}" = "1" ] || return 0
+	[ -n "${BASHPID}" ] && [ "${BASHPID}" != "$$" ] && return 0	# 只在主 shell 汇总
+	[ -n "${PROF_TMP}" ] || return 0				# 没初始化（--help、参数错误）：不打汇总
+	local wall
+	if [ -n "${PROF_CUR}" ];then	# 步骤内 exit：没有 END 行，按未完成补记
+		prof_rec "STEP" "${PROF_CUR}" "$(( $(now_ms) - ${PROF_CUR_T0} ))" "(未完成)"
+		PROF_CUR=""
+	fi
+	[ -s "${PROF_TMP}" ] || return 0	# 整段没产生记录：不建文件也不打汇总
+	wall=$(( $(now_ms) - PROF_T0 ))
+	local detail_ok=1
+	if ! { : >> "${PROF_LOG}"; } 2>/dev/null || ! cat "${PROF_TMP}" >> "${PROF_LOG}" 2>/dev/null;then
+		detail_ok=0	# 明细落盘失败只警告，stderr 汇总照旧
+	fi
+	if command -v awk >/dev/null 2>&1;then
+		{
+			echo ""
+			echo "==================== PROF 汇总 ===================="
+			echo "总墙钟: $(fmt_ms ${wall})    明细: ${PROF_LOG}"
+			[ ${detail_ok} -eq 0 ] && echo "[prof] 警告: ${PROF_LOG} 不可写，明细未落盘"
+			echo "---- 各步骤耗时 ----"
+			awk -F'\t' '$1=="STEP"{m=($4=="-")?"":"  [未完成]";k=$2 m;n[k]++;t[k]+=$3} END{for(k in n) printf "%12.3fs  x%-2d %s\n", t[k]/1000, n[k], k}' "${PROF_TMP}" | sort -rn
+			echo "---- 远程调用 ----"
+			awk -F'\t' '$1=="SSH"{sn++;st+=$3} $1=="SCP"{pn++;pt+=$3} END{printf "ssh %d 次 / %.1fs    scp %d 次 / %.1fs\n", sn, st/1000, pn, pt/1000}' "${PROF_TMP}"
+			echo "---- 最慢 5 次（耗时 / 类型 / 命令 / 步骤@目标）----"
+			awk -F'\t' '$1=="SSH"||$1=="SCP"{printf "%9.3fs  %-3s  %-60s  %s\n", $3/1000, $1, substr($4,1,60), substr($2,1,90)}' "${PROF_TMP}" | sort -rn | head -5
+			echo "==================================================="
+		} >&2
+	fi
+	rm -f "${PROF_TMP}"
+	PROF_TMP=""
+}
+
+# scp 包装：只加超时
+function scp() {
+	local t0="" dur rc
+	[ "${PROF}" = "1" ] && [ -n "${PROF_TMP}" ] && t0=$(now_ms)
+	timeout ${SCP_TIMEOUT} command scp "$@"
+	rc=$?
+	if [ -n "${t0}" ];then
+		dur=$(( $(now_ms) - t0 ))
+		prof_rec "SCP" "${PROF_CUR}" "${dur}" "args=$#"
+		[ "${dur}" -ge "${PROF_SLOW_MS}" ] && log_ts "SLOW scp 耗时 $(fmt_ms ${dur})"
+	fi
+	return ${rc}
+}
+
 # usage
 function usage() {
     cat << EOF
@@ -34,11 +158,16 @@ EOF
 
 # ssh exec cmd
 function ssh_cmd() {
-	local ip=$1
-	local cmd=$2
-	local ignore_error=$3
+	local ip=$1 cmd=$2 ignore_error=$3 t0="" dur rc
+	[ "${PROF}" = "1" ] && [ -n "${PROF_TMP}" ] && t0=$(now_ms)
 	ssh -i ${ssh_key} ${ssh_str} root@${ip} "${cmd}"
-	if [ $? -ne 0 ];then
+	rc=$?
+	if [ -n "${t0}" ];then
+		dur=$(( $(now_ms) - t0 ))
+		prof_rec "SSH" "${PROF_CUR}@${ip}" "${dur}" "${cmd}"
+		[ "${dur}" -ge "${PROF_SLOW_MS}" ] && log_ts "SLOW ssh ${ip} 耗时 $(fmt_ms ${dur})"
+	fi
+	if [ ${rc} -ne 0 ];then
 		echo "Error: exec cmd fail. [cmd]:${cmd}"
 		if [[ "${ignore_error}" != "y" ]];then
 			exit 1
@@ -97,7 +226,7 @@ function update_json_file() {
 	if [[ ${need_modify_json[@]} =~ ${action} ]];then
 		init_json
 		rm -rf ${json_file_name}
-		scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${json_file_path} ${work_path}
+		scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${json_file_path} ${work_path} || return 1
 		if [[ ${action} == "create" ]];then
 			insert_dir "update"
 		elif [[ ${action} == "del_update_dir" ]];then
@@ -106,7 +235,7 @@ function update_json_file() {
 			delete_dir
 			insert_dir "history"
 		fi
-		scp -i ${ssh_key} ${ssh_str} ${json_file_name} root@${source_ip}:${json_file_path}
+		scp -i ${ssh_key} ${ssh_str} ${json_file_name} root@${source_ip}:${json_file_path} || return 1
 		rm -rf ${json_file_name}
 	fi
 }
@@ -134,7 +263,7 @@ function save_pkg_commits(){
 	cmd="if [ ! -f "${commit_file_path}" ];then touch ${commit_file_path};fi"
 	ssh_cmd ${source_ip} "${cmd}"
 	rm -f ${commit_file_name}
-	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${commit_file_path} ${work_path}
+	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${commit_file_path} ${work_path} || return 1
 
 	if [[ ${action} == "del_pkg_rpm" ]];then
 		for pkg in ${pkglist[@]}
@@ -145,7 +274,7 @@ function save_pkg_commits(){
 		unset snapshot_id_list
 		get_snapshot_id
 		rm -f pkglist
-		scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${pkglist_file_path} ${work_path}
+		scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${pkglist_file_path} ${work_path} || return 1
 		latest_pkg=$(cat pkglist)
 		for pkg in ${pkglist[@]}
 		do
@@ -170,7 +299,7 @@ function save_pkg_commits(){
 		done
 		rm -f pkglist
 	fi
-	scp -i ${ssh_key} ${ssh_str} ${commit_file_name} root@${source_ip}:${commit_file_path}
+	scp -i ${ssh_key} ${ssh_str} ${commit_file_name} root@${source_ip}:${commit_file_path} || return 1
 	rm -f ${commit_file_name}
 }
 
@@ -244,7 +373,7 @@ function handle_64k_rpms() {
 	for rpm_file in ${sp4_64k_dir}/*.rpm
 	do
 		if [ -f "${rpm_file}" ]; then
-			scp -i ${ssh_key} ${ssh_str} ${rpm_file} root@${source_ip}:${arch_dir}/
+			scp -i ${ssh_key} ${ssh_str} ${rpm_file} root@${source_ip}:${arch_dir}/ || return 1
 		fi
 	done
 
@@ -275,7 +404,7 @@ function save_csv_file() {
 	cmd="if [ ! -f ${csv_file_path} ];then touch ${csv_file_path};fi"
 	ssh_cmd ${source_ip} "${cmd}"
 	rm -f ${csv_file_name}
-	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${csv_file_path} ${work_path}
+	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${csv_file_path} ${work_path} || return 1
 
 	if [[ ${action} == "update" ]] || [[ ${action} == "create" ]];then
 		declare -A pkg_rpms_map
@@ -303,7 +432,7 @@ function save_csv_file() {
 			sed -i "/^${pkg%%:*},/d" ${csv_file_name}
 		done
 	fi
-	scp -i ${ssh_key} ${ssh_str} ${csv_file_name} root@${source_ip}:${csv_file_path}
+	scp -i ${ssh_key} ${ssh_str} ${csv_file_name} root@${source_ip}:${csv_file_path} || return 1
 	rm -f ${csv_file_name}
 }
 
@@ -332,7 +461,7 @@ function remove_published_rpm(){
 	done
 
 	rm -f pkglist
-	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${pkglist_file_path} ${work_path}
+	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${pkglist_file_path} ${work_path} || return 1
 
 	for ar in ${arch[@]}
 	do
@@ -358,7 +487,7 @@ function remove_published_rpm(){
 			fi
 		done
 	done
-	scp -i ${ssh_key} ${ssh_str} pkglist root@${source_ip}:${pkglist_file_path}
+	scp -i ${ssh_key} ${ssh_str} pkglist root@${source_ip}:${pkglist_file_path} || return 1
 	rm -f pkglist
 	echo "[INFO]: Finish delete published rpm from ${update_path}"
 }
@@ -410,15 +539,20 @@ function check_update_rpm() {
 	pkg_x86_path="${update_path}/x86_64/Packages"
 	cmd="cd ${pkg_arm_path} && ls *.rpm > /tmp/update_arm_rpmlist && cd ${pkg_src_path} && ls *.rpm > /tmp/update_src_rpmlist && cd ${pkg_x86_path} && ls *.rpm > /tmp/update_x86_rpmlist"
 	ssh_cmd ${source_ip} "${cmd}"
-	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:/tmp/update_arm_rpmlist ${work_path}
-	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:/tmp/update_src_rpmlist ${work_path}
-	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:/tmp/update_x86_rpmlist ${work_path}
+	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:/tmp/update_arm_rpmlist ${work_path} || return 1
+	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:/tmp/update_src_rpmlist ${work_path} || return 1
+	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:/tmp/update_x86_rpmlist ${work_path} || return 1
 	cmd="cd /tmp && rm -f update_arm_rpmlist update_src_rpmlist update_x86_rpmlist"
 	ssh_cmd ${source_ip} "${cmd}"
 
 	parse_data arm_rpmlist update_arm_rpmlist ${pkg_arm_path}
 	parse_data src_rpmlist update_src_rpmlist ${pkg_src_path}
 	parse_data x86_rpmlist update_x86_rpmlist ${pkg_x86_path}
+	if [[ ${action} != "del_pkg_rpm" ]] && [ ! -s arm_rpmlist ] && [ ! -s x86_rpmlist ];then
+		echo "[ERROR] 两个架构都没有下载到任何 rpm，请检查上面的 ccb 下载输出。"
+		rm -f *_rpmlist check_result
+		exit 1
+	fi
 	echo "======================检查结果汇总======================"
 	if [ -s check_result ];then
 		if [[ ${action} == "del_pkg_rpm" ]];then
@@ -443,7 +577,7 @@ function copy_rpm() {
 	cmd="if [ ! -d ${update_path} ];then mkdir -p ${update_path} && cd ${update_path} && mkdir -p aarch64/Packages x86_64/Packages source/Packages && touch pkglist;fi"
 	ssh_cmd ${source_ip} "${cmd}"
 	rm -f pkglist
-	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${pkglist_file_path} ${work_path}
+	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${pkglist_file_path} ${work_path} || return 1
 	arch=(aarch64 x86_64)
 	for pkg in ${pkglist[@]}
 	do
@@ -467,15 +601,15 @@ function copy_rpm() {
 
 			done
 			ls ${rpm_dir}/*.rpm | awk -F'/' '{print $NF}' > ${rpm_dir}_rpmlist
-			scp -i ${ssh_key} ${ssh_str} ./${rpm_dir}/*.src.rpm root@${source_ip}:${update_path}/source/Packages/
+			scp -i ${ssh_key} ${ssh_str} ./${rpm_dir}/*.src.rpm root@${source_ip}:${update_path}/source/Packages/ || return 1
 			rm -f ${rpm_dir}/*.src.rpm
-			scp -i ${ssh_key} ${ssh_str} ./${rpm_dir}/*.rpm root@${source_ip}:${update_path}/${ar}/Packages/
+			scp -i ${ssh_key} ${ssh_str} ./${rpm_dir}/*.rpm root@${source_ip}:${update_path}/${ar}/Packages/ || return 1
 			rm -rf ${rpm_dir}
 		done
 		echo ${pkg%%:*} >> pkglist
 	done
 	sort -u pkglist -o pkglist
-	scp -i ${ssh_key} ${ssh_str} pkglist root@${source_ip}:${pkglist_file_path}
+	scp -i ${ssh_key} ${ssh_str} pkglist root@${source_ip}:${pkglist_file_path} || return 1
 	rm -f pkglist
 }
 
@@ -487,17 +621,17 @@ function del_update_dir(){
 
 # Update packages binaries
 function update_rpm(){
-	cmd="if [ ! -d ${update_path} ];then echo \"error: ${update_path} is not exist.\" && exit 1;fi"
+	cmd="if [ ! -d ${update_path} ];then echo \"error: ${update_path} is not exist，请先用 action=create 对同一 update_dir 建目录.\" && exit 1;fi"
 	ssh_cmd ${source_ip} "${cmd}"
 	echo "开始更新${update_path}目录中软件包(${pkglist[@]})的二进制!"
-	del_pkg_rpm
-	copy_rpm
+	must_step del_pkg_rpm
+	must_step copy_rpm
 }
 
 # Delete packages binaries
 function del_pkg_rpm() {
 	rm -f ${csv_file_name}
-	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${csv_file_path} ${work_path}
+	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${csv_file_path} ${work_path} || return 1
 	for pkg in ${pkglist[@]}
 	do
 		rpms=$(grep "^${pkg}," ${csv_file_name} | awk -F',' '{print $NF}')
@@ -509,18 +643,20 @@ function del_pkg_rpm() {
 	done
 	if [[ ${action} == "del_pkg_rpm" ]];then
 		rm -f pkglist
-		scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${pkglist_file_path} ${work_path}
+		scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${pkglist_file_path} ${work_path} || return 1
 		for pkg in ${pkglist[@]}
 		do
 			sed -i "/^${pkg%%:*}$/d" pkglist
 		done	
-		scp -i ${ssh_key} ${ssh_str} pkglist root@${source_ip}:${pkglist_file_path}
+		scp -i ${ssh_key} ${ssh_str} pkglist root@${source_ip}:${pkglist_file_path} || return 1
 		rm -f pkglist
 	fi
 }
+trap prof_summary EXIT
+
 # Publish all packages binaries
 function release_rpm(){
-	cmd="if [ ! -d ${update_path} ];then echo \"error: ${update_path} is not exist.\" && exit 1;fi"
+	cmd="if [ ! -d ${update_path} ];then echo \"error: ${update_path} is not exist，请先用 action=create 对同一 update_dir 建目录.\" && exit 1;fi"
 	ssh_cmd ${source_ip} "${cmd}"
 	
 	cmd="if [ ! -d ${backup_path} ];then mkdir -p ${backup_path}/aarch64/Packages ${backup_path}/x86_64/Packages ${backup_path}/source/Packages;fi"
@@ -539,17 +675,17 @@ function release_rpm(){
 			ssh_cmd ${source_ip} "${cmd}"
 
 			# release rpm
-			scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${update_path}/${arch}/Packages/*.rpm ./${arch}/
-			scp -i ${ssh_key} ${ssh_str} ./${arch}/*.rpm root@${release_ip}:${release_path}/${arch}/Packages/
+			scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${update_path}/${arch}/Packages/*.rpm ./${arch}/ || return 1
+			scp -i ${ssh_key} ${ssh_str} ./${arch}/*.rpm root@${release_ip}:${release_path}/${arch}/Packages/ || return 1
 			rm -rf ${arch}
 		done
 		echo "release all rpms succeed."
 	else
 		flag=0
 		rm -f ${csv_file_name} pkglist 
-		scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${pkglist_file_path} ${work_path}
+		scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${pkglist_file_path} ${work_path} || return 1
 		pkglist_file_content=$(cat pkglist)
-		scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${csv_file_path} ${work_path}
+		scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${csv_file_path} ${work_path} || return 1
 		rm -rf ${arch_list[@]} && mkdir ${arch_list[@]}
 		for pkg in ${pkglist[@]}
 		do
@@ -569,7 +705,7 @@ function release_rpm(){
 						for arch in ${arch_list[@]}
 						do
 							if [[ ${res} =~ "${update_dir}/${arch}" ]];then
-								scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${res} ./${arch}/
+								scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${res} ./${arch}/ || return 1
 								break
 							fi
 						done
@@ -589,9 +725,9 @@ function release_rpm(){
 		for arch in ${arch_list[@]}
 		do
 			# backup rpm
-			scp -i ${ssh_key} ${ssh_str} ./${arch}/*.rpm root@${source_ip}:${backup_path}/${arch}/Packages/
+			scp -i ${ssh_key} ${ssh_str} ./${arch}/*.rpm root@${source_ip}:${backup_path}/${arch}/Packages/ || return 1
 			# release some package rpms
-			scp -i ${ssh_key} ${ssh_str} ./${arch}/*.rpm root@${release_ip}:${release_path}/${arch}/Packages/
+			scp -i ${ssh_key} ${ssh_str} ./${arch}/*.rpm root@${release_ip}:${release_path}/${arch}/Packages/ || return 1
 			rm -rf ${arch}
 		done
 		echo "release some packages rpms succeed."
@@ -680,48 +816,57 @@ function main() {
 	commit_file_name="${branch}-package-commit.txt"
 	commit_file_path="${update_path}/${commit_file_name}"
 	pkglist_file_path="${update_path}/pkglist"
-	ssh_str="-o ServerAliveInterval=60 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
-	
+	ssh_str="-o BatchMode=yes -o ServerAliveInterval=60 -o ServerAliveCountMax=3 -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+	prof_init
+
 	install_jq
 	install_createrepo
-	if [ ${action} == "create" ];then
-		copy_rpm
-		handle_64k_rpms
-		update_json_file
-		save_csv_file "${action}" "${branch}" "${update_path}"
-		save_csv_file "" "${branch}" "${update_path}"
-		check_update_rpm
-		remove_published_rpm
-		update_repodata ${source_ip} ${update_path}
-		save_pkg_commits
-	elif [ ${action} == "update" ];then
-		update_rpm
-		handle_64k_rpms
-		save_csv_file "${action}" "${branch}" "${update_path}"
-		save_csv_file "" "${branch}" "${update_path}"
-		check_update_rpm
-		remove_published_rpm
-		update_repodata ${source_ip} ${update_path}
-		save_pkg_commits
-	elif [ ${action} == "del_update_dir" ];then
-		del_update_dir
-		update_json_file
-	elif [ ${action} == "del_pkg_rpm" ];then
-		del_pkg_rpm
-		check_update_rpm
-		save_csv_file "${action}" "${branch}" "${update_path}"
-		save_csv_file "" "${branch}" "${update_path}"
-		update_repodata ${source_ip} ${update_path}
-		save_pkg_commits
-	elif [ ${action} == "release" ];then
-		release_rpm
-		save_csv_file "${action}" "${branch}" "${update_path}"
-		update_repodata ${release_ip} ${release_path}
-		update_json_file
-	else
-		echo "error, please check parameters"
-		exit 1
-	fi
+	command -v jq >/dev/null 2>&1 || { echo "error: 运行机缺少 jq，请先安装"; exit 1; }
+	case "${action}" in
+		create)
+			must_step copy_rpm
+			must_step handle_64k_rpms
+			must_step update_json_file
+			must_step save_csv_file "${action}" "${branch}" "${update_path}"
+			must_step save_csv_file "" "${branch}" "${update_path}"
+			must_step check_update_rpm
+			must_step remove_published_rpm
+			must_step update_repodata ${source_ip} ${update_path}
+			must_step save_pkg_commits
+			;;
+		update)
+			must_step update_rpm
+			must_step handle_64k_rpms
+			must_step save_csv_file "${action}" "${branch}" "${update_path}"
+			must_step save_csv_file "" "${branch}" "${update_path}"
+			must_step check_update_rpm
+			must_step remove_published_rpm
+			must_step update_repodata ${source_ip} ${update_path}
+			must_step save_pkg_commits
+			;;
+		del_update_dir)
+			must_step del_update_dir
+			must_step update_json_file
+			;;
+		del_pkg_rpm)
+			must_step del_pkg_rpm
+			must_step check_update_rpm
+			must_step save_csv_file "${action}" "${branch}" "${update_path}"
+			must_step save_csv_file "" "${branch}" "${update_path}"
+			must_step update_repodata ${source_ip} ${update_path}
+			must_step save_pkg_commits
+			;;
+		release)
+			must_step release_rpm
+			must_step save_csv_file "${action}" "${branch}" "${update_path}"
+			must_step update_repodata ${release_ip} ${release_path}
+			must_step update_json_file
+			;;
+		*)
+			echo "error, please check parameters"
+			exit 1
+			;;
+	esac
 }
 
 main "$@"
