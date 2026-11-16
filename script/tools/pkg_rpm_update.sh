@@ -231,45 +231,48 @@ function install_createrepo() {
 
 # Init json file
 function init_json() {
-	cmd="if [ ! -s ${json_file_path} ];then echo '{' > ${json_file_path} && sed -i '/{/a\ \t\"update\":[\n\t],\n\t\"history\":[\n\t]\n}' ${json_file_path};fi"
+	local cmd="if [ ! -s ${json_file_path} ];then echo '{' > ${json_file_path} && sed -i '/{/a\ \t\"update\":[\n\t],\n\t\"history\":[\n\t]\n}' ${json_file_path};fi"
 	ssh_cmd ${source_ip} "${cmd}"
+}
+
+# 清理残留的尾逗号
+function json_sanitize() {
+	sed -i ':a;N;$!ba;s/,[[:space:]]*]/]/g;s/,[[:space:]]*}/}/g' "${json_file_name}"
 }
 
 # Insert the UPDATE directory name into the JSON file
 function insert_dir() {
 	local operation=$1
-	line=$(grep "${update_dir}\"$" ${json_file_name})
-	if [ ! -n "${line}" ];then
-		sed -i "/\"${operation}\"/ a\		{\n			\"dir\": \"${update_dir}\"\n		}," ${json_file_name}
-	fi
+	jq --arg d "${update_dir}" --arg op "${operation}" '
+		if ([.[$op][]? | .dir] | index($d)) then .
+		else .[$op] = ([{"dir": $d}] + (.[$op] // [])) end' \
+		"${json_file_name}" > "${json_file_name}.tmp" && mv -f "${json_file_name}.tmp" "${json_file_name}"
 }
 
 # Delete the UPDATE directory name in the JSON file
 function delete_dir() {
-	line=$(grep "${update_dir}\"$" ${json_file_name})
-	if [ -n "${line}" ];then
-		sed -i -e "/${update_dir}\"$/{n;d}" -e "\$!N;/\n.*${update_dir}\"$/!P;D" ${json_file_name}
-		sed -i "/${update_dir}\"$/d" ${json_file_name}
-	fi
+	jq --arg d "${update_dir}" \
+		'.update = ((.update // []) | map(select(.dir != $d))) | .history = ((.history // []) | map(select(.dir != $d)))' \
+		"${json_file_name}" > "${json_file_name}.tmp" && mv -f "${json_file_name}.tmp" "${json_file_name}"
 }
 
 # Update the contents of the JSON file
 function update_json_file() {
-	if [[ ${need_modify_json[@]} =~ ${action} ]];then
-		init_json
-		rm -rf ${json_file_name}
-		scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${json_file_path} ${work_path} || return 1
-		if [[ ${action} == "create" ]];then
-			insert_dir "update"
-		elif [[ ${action} == "del_update_dir" ]];then
-			delete_dir
-		elif [[ ${action} == "release" ]];then
-			delete_dir
-			insert_dir "history"
-		fi
-		scp -i ${ssh_key} ${ssh_str} ${json_file_name} root@${source_ip}:${json_file_path} || return 1
-		rm -rf ${json_file_name}
-	fi
+	case "${action}" in
+		create|del_update_dir|release) : ;;
+		*) return 0 ;;
+	esac
+	init_json
+	rm -rf ${json_file_name}
+	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${json_file_path} ${work_path} || return 1
+	json_sanitize
+	case "${action}" in
+		create)		insert_dir "update" || return 1 ;;
+		del_update_dir)	delete_dir || return 1 ;;
+		release)	delete_dir || return 1; insert_dir "history" || return 1 ;;
+	esac
+	scp -i ${ssh_key} ${ssh_str} ${json_file_name} root@${source_ip}:${json_file_path} || return 1
+	rm -rf ${json_file_name}
 }
 
 # get project snapshot_id
@@ -292,7 +295,7 @@ function get_snapshot_id() {
 
 # search package commits
 function save_pkg_commits(){
-	cmd="if [ ! -f "${commit_file_path}" ];then touch ${commit_file_path};fi"
+	local cmd="if [ ! -f "${commit_file_path}" ];then touch ${commit_file_path};fi"
 	ssh_cmd ${source_ip} "${cmd}"
 	rm -f ${commit_file_name}
 	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${commit_file_path} ${work_path} || return 1
@@ -300,34 +303,43 @@ function save_pkg_commits(){
 	if [[ ${action} == "del_pkg_rpm" ]];then
 		for pkg in ${pkglist[@]}
 		do
-			sed -i "/^${pkg%%:*}:/d" ${commit_file_name}
+			pkg_name=${pkg%%:*}
+			sed -i "/^${pkg_name//./\\.}:/d" ${commit_file_name}
 		done
 	elif [[ ${action} == "create" ]] || [[ ${action} == "update" ]];then
 		unset snapshot_id_list
 		get_snapshot_id
 		rm -f pkglist
 		scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${pkglist_file_path} ${work_path} || return 1
-		latest_pkg=$(cat pkglist)
+		# 逐个 snapshot 查询 spec_commits
+		local -A spec_commit_map=() wanted=()
+		local pending pkg_name commit_id
 		for pkg in ${pkglist[@]}
 		do
-			if [[ ${pkg} =~ ":" ]];then
-				local pkg=${pkg%%:*}
-			fi
-			if [[ ${latest_pkg[@]} =~ ${pkg} ]];then
-				for snapshot_id in ${snapshot_id_list[@]}
-				do
-					commit_id=$(ccb select snapshots _id=${snapshot_id} -f spec_commits | jq -r ".[0]._source.spec_commits[\"${pkg}\"].commit_id")
-					if [[ ${commit_id} != "null" ]];then
-						break
-					fi
-				done
-				sed -i "/^${pkg}:/d" ${commit_file_name}
-				if [[ ${commit_id} == "null" ]];then
-					echo "${pkg}:" >> ${commit_file_name}
-				else
-					echo "${pkg}:${commit_id}" >> ${commit_file_name}
-				fi
-			fi
+			wanted[${pkg%%:*}]=1
+		done
+		pending=${#wanted[@]}
+		for snapshot_id in ${snapshot_id_list[@]}
+		do
+			[ ${pending} -le 0 ] && break
+			while IFS=$'\t' read -r pkg_name commit_id
+			do
+				[ -n "${pkg_name}" ] || continue
+				[ -n "${wanted[$pkg_name]}" ] || continue
+				[ -n "${spec_commit_map[$pkg_name]}" ] && continue
+				[ -n "${commit_id}" ] && [ "${commit_id}" != "null" ] || continue
+				spec_commit_map[$pkg_name]="${commit_id}"	# 时间倒序，保留第一个非 null
+				pending=$(( pending - 1 ))
+			done < <(ccb select snapshots _id=${snapshot_id} -f spec_commits 2>/dev/null \
+				| jq -r '.[0]._source.spec_commits // {} | to_entries[] | "\(.key)\t\(.value.commit_id)"')
+		done
+		for pkg in ${pkglist[@]}
+		do
+			pkg=${pkg%%:*}
+			grep -qxF "${pkg}" pkglist || continue
+			commit_id="${spec_commit_map[$pkg]:-}"
+			sed -i "/^${pkg//./\\.}:/d" ${commit_file_name}
+			echo "${pkg}:${commit_id}" >> ${commit_file_name}
 		done
 		rm -f pkglist
 	fi
@@ -415,10 +427,10 @@ function handle_64k_rpms() {
 		local base_pkg=${pkg%%:*}
 		case "${base_pkg}" in
 			kernel)
-				ls ${sp4_64k_dir}/kernel-64k-*.rpm 2>/dev/null | awk -F'/' '{print $NF}' >> ${project}-aarch64-${pkg}_rpmlist
+				(cd ${sp4_64k_dir} && ls kernel-64k-*.rpm) 2>/dev/null >> ${project}-aarch64-${pkg}_rpmlist
 				;;
 			umdk)
-				ls ${sp4_64k_dir}/umdk-*.rpm 2>/dev/null | awk -F'/' '{print $NF}' >> ${project}-aarch64-${pkg}_rpmlist
+				(cd ${sp4_64k_dir} && ls umdk-*.rpm) 2>/dev/null >> ${project}-aarch64-${pkg}_rpmlist
 				;;
 		esac
 	done
@@ -431,9 +443,9 @@ function save_csv_file() {
 	local suffix="$1"
 	local csv_file_name="${2}${suffix:+_$suffix}.csv"
 	local csv_file_path="${3}/${csv_file_name}"
-	local base_pkg rpms line
+	local base_pkg rpms line pkg_name
 
-	cmd="if [ ! -f ${csv_file_path} ];then touch ${csv_file_path};fi"
+	local cmd="if [ ! -f ${csv_file_path} ];then touch ${csv_file_path};fi"
 	ssh_cmd ${source_ip} "${cmd}"
 	rm -f ${csv_file_name}
 	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${csv_file_path} ${work_path} || return 1
@@ -452,7 +464,7 @@ function save_csv_file() {
 		done
 		for base_pkg in ${!pkg_rpms_map[@]}
 		do
-			sed -i "/^${base_pkg},/d" ${csv_file_name}
+			sed -i "/^${base_pkg//./\\.},/d" ${csv_file_name}
 			rpms=$(echo ${pkg_rpms_map[$base_pkg]} | tr ' ' '\n' | sort -u | tr '\n' ' ')
 			line="${base_pkg},${rpms}"
 			echo ${line} >> ${csv_file_name}
@@ -461,7 +473,8 @@ function save_csv_file() {
 	else
 		for pkg in ${pkglist[@]}
 		do
-			sed -i "/^${pkg%%:*},/d" ${csv_file_name}
+			pkg_name=${pkg%%:*}
+			sed -i "/^${pkg_name//./\\.},/d" ${csv_file_name}
 		done
 	fi
 	scp -i ${ssh_key} ${ssh_str} ${csv_file_name} root@${source_ip}:${csv_file_path} || return 1
@@ -471,54 +484,92 @@ function save_csv_file() {
 # Remove published rpms in update_xxx
 function remove_published_rpm(){
 	echo "[INFO]: Start delete published rpm from ${update_path}"
-	echo "${publish_src_path[@]}"
-	unset source_rpmlist bin_rpmlist
+	declare -A published_src=() published_bin=()
+	local path ar pkg pkg_rpm name pkg_rpmlist
 	for path in ${publish_src_path[@]}
 	do
-		cmd="cd ${path} && ls *.src.rpm"
-		tmp_source_rpmlist=$(ssh_cmd ${release_ip} "${cmd}")
-		source_rpmlist+=(${tmp_source_rpmlist[@]})
+		while read -r name
+		do
+			[ -n "${name}" ] && published_src[${name}]=1
+		done <<< "$(ssh_cmd ${release_ip} "cd ${path} && { ls *.src.rpm 2>/dev/null || true; }")"
 	done
 
-	echo "${publish_bin_path[@]}"
-	arch=(aarch64 x86_64)
-	for ar in ${arch[@]}
+	for ar in aarch64 x86_64
 	do
 		for path in ${publish_bin_path[@]}
 		do
-			cmd="cd ${path}/${ar}/Packages && ls *.rpm"
-			tmp_rpmlist=$(ssh_cmd ${release_ip} "${cmd}")
-			bin_rpmlist+=(${tmp_rpmlist[@]})
+			while read -r name
+			do
+				[ -n "${name}" ] && published_bin[${name}]=1
+			done <<< "$(ssh_cmd ${release_ip} "cd ${path}/${ar}/Packages && { ls *.rpm 2>/dev/null || true; }")"
 		done
 	done
 
 	rm -f pkglist
 	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${pkglist_file_path} ${work_path} || return 1
 
-	for ar in ${arch[@]}
+	local -a del_src=() del_bin=() del_pkgs=()
+	local -A seen_src=()	# src.rpm 同时出现在两个架构的 _rpmlist 里，用它只提示一次
+	for ar in aarch64 x86_64
 	do
 		for pkg in ${pkglist[@]}
 		do
-			pkg_rpmlist=$(cat ${project}-${ar}-${pkg}_rpmlist)
-			if [ -n "${pkg_rpmlist}" ];then
-				for pkg_rpm in ${pkg_rpmlist[@]}
-				do
-					if [[ ${source_rpmlist[@]} =~ ${pkg_rpm} ]];then
+			pkg_rpmlist=$(cat ${project}-${ar}-${pkg}_rpmlist 2>/dev/null)
+			[ -n "${pkg_rpmlist}" ] || continue
+			for pkg_rpm in ${pkg_rpmlist[@]}
+			do
+				if [ -n "${published_src[${pkg_rpm}]}" ];then
+					# src.rpm 只删一次
+					if [ -z "${seen_src[${pkg_rpm}]}" ];then
 						echo "[WARNING]: ${pkg_rpm} has been published, will delete from dailybuild ${update_path}/source"
-						cmd="rm -f ${update_path}/source/Packages/${pkg_rpm}"
-						ssh_cmd ${source_ip} "${cmd}"
-						sed -i "/^${pkg%%:*}$/d" pkglist
+						seen_src[${pkg_rpm}]=1
+						del_src+=("${pkg_rpm}")
 					fi
-					if [[ ${bin_rpmlist[@]} =~ ${pkg_rpm} ]];then
-						echo "[WARNING]: ${pkg_rpm} has been published, will delete from dailybuild ${update_path}/${ar}"
-						cmd="rm -f ${update_path}/${ar}/Packages/${pkg_rpm}"
-						ssh_cmd ${source_ip} "${cmd}"
-						sed -i "/^${pkg%%:*}$/d" pkglist
-					fi
-				done
-			fi
+					del_pkgs+=("${pkg%%:*}")
+				fi
+				if [ -n "${published_bin[${pkg_rpm}]}" ];then
+					echo "[WARNING]: ${pkg_rpm} has been published, will delete from dailybuild ${update_path}/${ar}"
+					del_bin+=("${pkg_rpm}")
+					del_pkgs+=("${pkg%%:*}")
+				fi
+			done
 		done
 	done
+
+	# 校验待删 rpm 名的字符
+	for name in ${del_src[@]} ${del_bin[@]}
+	do
+		case "${name}" in *[!A-Za-z0-9._+~%^-]*) echo "error: rpm 名含非法字符: ${name}"; return 1 ;; esac
+	done
+	# 合并远端命令
+	local del_src_str="${del_src[*]}" del_bin_str="${del_bin[*]}"
+	echo "[INFO] 待删除已发布包: src=[${del_src_str}] bin=[${del_bin_str}]"
+	local -a rm_paths=()
+	if [ -n "${del_src_str}" ];then
+		for name in ${del_src_str}
+		do
+			rm_paths+=("${update_path}/source/Packages/${name}")
+		done
+		ssh_cmd ${source_ip} "rm -f ${rm_paths[*]}"
+		rm_paths=()
+	fi
+	if [ -n "${del_bin_str}" ];then
+		for ar in aarch64 x86_64
+		do
+			for name in ${del_bin_str}
+			do
+				rm_paths+=("${update_path}/${ar}/Packages/${name}")
+			done
+			ssh_cmd ${source_ip} "rm -f ${rm_paths[*]}"
+			rm_paths=()
+		done
+	fi
+	if [ ${#del_pkgs[@]} -gt 0 ];then
+		for pkg in ${del_pkgs[@]}
+		do
+			sed -i "/^${pkg//./\\.}\$/d" pkglist
+		done
+	fi
 	scp -i ${ssh_key} ${ssh_str} pkglist root@${source_ip}:${pkglist_file_path} || return 1
 	rm -f pkglist
 	echo "[INFO]: Finish delete published rpm from ${update_path}"
@@ -526,28 +577,20 @@ function remove_published_rpm(){
 
 # Process the data
 function parse_data(){
-	compare_file=$1
-	base_file=$2
-	pkg_path=$3
-	if [ -s ${base_file} ];then
-		for line in `cat ${compare_file}`
-		do
-			grep "^${line}$" ${base_file}
-			if [[ $? -eq 0 ]];then
-				if [[ ${action} == "del_pkg_rpm" ]];then
-					echo "${pkg_path}目录中多余二进制:${line}" >> check_result
-				fi
-			else
-				if [[ ${action} != "del_pkg_rpm" ]];then
-					echo "${pkg_path}目录中缺少二进制:${line}" >> check_result
-				fi
-			fi
-		done
+	local compare_file=$1
+	local base_file=$2
+	local pkg_path=$3
+	[ -s ${base_file} ] || return 0
+	if [[ ${action} == "del_pkg_rpm" ]];then
+		comm -12 <(sort -u ${compare_file}) <(sort -u ${base_file}) | sed "s|^|${pkg_path}目录中多余二进制:|" >> check_result
+	else
+		comm -23 <(sort -u ${compare_file}) <(sort -u ${base_file}) | sed "s|^|${pkg_path}目录中缺少二进制:|" >> check_result
 	fi
 }
 
 # Check packages binaries
 function check_update_rpm() {
+	local cmd msg pkg_arm_path pkg_src_path pkg_x86_path
 	echo "Start checking update directory package binaries..."
 	rm -f arm_rpmlist x86_rpmlist src_rpmlist check_result
 	if [[ ${action} == "del_pkg_rpm" ]];then
@@ -569,7 +612,9 @@ function check_update_rpm() {
 	pkg_arm_path="${update_path}/aarch64/Packages"
 	pkg_src_path="${update_path}/source/Packages"
 	pkg_x86_path="${update_path}/x86_64/Packages"
-	cmd="cd ${pkg_arm_path} && ls *.rpm > /tmp/update_arm_rpmlist && cd ${pkg_src_path} && ls *.rpm > /tmp/update_src_rpmlist && cd ${pkg_x86_path} && ls *.rpm > /tmp/update_x86_rpmlist"
+	# 目录可能不存在或为空
+	ssh_cmd ${source_ip} "rm -f /tmp/update_arm_rpmlist /tmp/update_src_rpmlist /tmp/update_x86_rpmlist" >/dev/null 2>&1
+	cmd="if [ -d ${pkg_arm_path} ];then cd ${pkg_arm_path} && { ls *.rpm 2>/dev/null || true; }; fi > /tmp/update_arm_rpmlist; if [ -d ${pkg_src_path} ];then cd ${pkg_src_path} && { ls *.rpm 2>/dev/null || true; }; fi > /tmp/update_src_rpmlist; if [ -d ${pkg_x86_path} ];then cd ${pkg_x86_path} && { ls *.rpm 2>/dev/null || true; }; fi > /tmp/update_x86_rpmlist; true"
 	ssh_cmd ${source_ip} "${cmd}"
 	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:/tmp/update_arm_rpmlist ${work_path} || return 1
 	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:/tmp/update_src_rpmlist ${work_path} || return 1
@@ -582,26 +627,22 @@ function check_update_rpm() {
 	parse_data x86_rpmlist update_x86_rpmlist ${pkg_x86_path}
 	if [[ ${action} != "del_pkg_rpm" ]] && [ ! -s arm_rpmlist ] && [ ! -s x86_rpmlist ];then
 		echo "[ERROR] 两个架构都没有下载到任何 rpm，请检查上面的 ccb 下载输出。"
-		rm -f *_rpmlist check_result
+		rm -f arm_rpmlist src_rpmlist x86_rpmlist ${arm_list} ${src_list} ${x86_list} check_result
 		exit 1
 	fi
 	echo "======================检查结果汇总======================"
 	if [ -s check_result ];then
 		if [[ ${action} == "del_pkg_rpm" ]];then
 			echo "删除${update_path}目录中软件包(${pkglist[@]})的二进制失败!"
-			rm -f *_rpmlist check_result
-			exit 1
+		else
+			cat check_result
 		fi
-		cat check_result
-		rm -f *arm_rpmlist *src_rpmlist *x86_rpmlist check_result
+		rm -f arm_rpmlist src_rpmlist x86_rpmlist ${arm_list} ${src_list} ${x86_list} check_result
 		exit 1
-	else
-		if [[ ${action} == "del_pkg_rpm" ]];then
-			echo "删除${update_path}目录中软件包(${pkglist[@]})的二进制成功!"
-		fi
-		echo "经过检查后，${update_path}目录中软件包(${pkglist[@]})的二进制无缺失且无多余！"
-		rm -f *arm_rpmlist *src_rpmlist *x86_rpmlist check_result
 	fi
+	[[ ${action} == "del_pkg_rpm" ]] && echo "删除${update_path}目录中软件包(${pkglist[@]})的二进制成功!"
+	echo "经过检查后，${update_path}目录中软件包(${pkglist[@]})的二进制无缺失且无多余！"
+	rm -f arm_rpmlist src_rpmlist x86_rpmlist ${arm_list} ${src_list} ${x86_list} check_result
 }
 
 # 下载并上传单个 (软件包, 架构) 的 rpm
@@ -705,39 +746,52 @@ function copy_rpm() {
 
 # Delete UPDATE directory
 function del_update_dir(){
-	cmd="if [ -d ${update_path} ];then rm -rf ${update_path} && echo \"删除${update_path}目录成功.\";fi"
+	local cmd="if [ -d ${update_path} ];then rm -rf ${update_path} && echo \"删除${update_path}目录成功.\";fi"
 	ssh_cmd ${source_ip} "${cmd}"
 }
 
 # Update packages binaries
 function update_rpm(){
-	cmd="if [ ! -d ${update_path} ];then echo \"error: ${update_path} is not exist，请先用 action=create 对同一 update_dir 建目录.\" && exit 1;fi"
+	local cmd="if [ ! -d ${update_path} ];then echo \"error: ${update_path} is not exist，请先用 action=create 对同一 update_dir 建目录.\" && exit 1;fi"
 	ssh_cmd ${source_ip} "${cmd}"
 	echo "开始更新${update_path}目录中软件包(${pkglist[@]})的二进制!"
 	must_step del_pkg_rpm
 	must_step copy_rpm
 }
 
+# 把 rpm 名列表拼成 find 的 -name 表达式
+function build_find_expr() {
+	local name expr=""
+	for name in "$@"
+	do
+		case "${name}" in *[!A-Za-z0-9._+~%^-]*) echo "error: rpm 名含非法字符: ${name}" >&2; return 1 ;; esac
+		expr="${expr} -o -name ${name}"
+	done
+	echo "${expr# -o }"
+}
+
 # Delete packages binaries
 function del_pkg_rpm() {
 	rm -f ${csv_file_name}
 	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${csv_file_path} ${work_path} || return 1
+	local pkg pkg_name name expr rpms cmd
 	for pkg in ${pkglist[@]}
 	do
 		rpms=$(grep "^${pkg}," ${csv_file_name} | awk -F',' '{print $NF}')
-		for name in ${rpms[@]}
-		do
-			cmd="cd ${update_path} && find . -name ${name} | xargs rm -f"
-			ssh_cmd ${source_ip} "${cmd}"
-		done
+		[ -n "${rpms}" ] || continue
+		# 每个包拼一条 find 表达式
+		expr=$(build_find_expr ${rpms[@]}) || return 1
+		cmd="cd ${update_path} && find . \\( ${expr} \\) -delete"
+		ssh_cmd ${source_ip} "${cmd}"
 	done
 	if [[ ${action} == "del_pkg_rpm" ]];then
 		rm -f pkglist
 		scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${pkglist_file_path} ${work_path} || return 1
 		for pkg in ${pkglist[@]}
 		do
-			sed -i "/^${pkg%%:*}$/d" pkglist
-		done	
+			pkg_name=${pkg%%:*}
+			sed -i "/^${pkg_name//./\\.}\$/d" pkglist
+		done
 		scp -i ${ssh_key} ${ssh_str} pkglist root@${source_ip}:${pkglist_file_path} || return 1
 		rm -f pkglist
 	fi
@@ -951,6 +1005,10 @@ function main() {
 	if [ "x${update_dir}" == "x" ];then
 		update_dir="update_"`date +%Y%m%d`
 	fi
+	# update_dir 仅允许安全字符
+	case "${update_dir}" in
+		""|.|..|*[!A-Za-z0-9._-]*)	echo "error: update_dir=\"${update_dir}\" 不合法（只允许字母数字与 . _ -，且不能是 . 或 ..）"; exit 1 ;;
+	esac
 
 	if [ -z "${action}" ] || [ -z "${project}" ] || [ -z "${update_dir}" ] || [ -z "${source_ip}" ] || [ -z "${release_ip}" ] || [ -z "${ssh_key}" ];then
 		echo "Error: please check the params."
@@ -958,14 +1016,14 @@ function main() {
 		exit 1
 	fi
 
-	need_pkglist=(create del_pkg_rpm update)
-	if [[ ${need_pkglist[@]} =~ ${action} ]];then
-		if [ -z "${pkglist[@]}" ];then
-			echo "Error: pkglist is empty."
-			usage
-			exit 1
-		fi
-	fi
+	case "${action}" in
+		create|del_pkg_rpm|update)
+			if [ -z "${pkglist}" ];then
+				echo "Error: pkglist is empty."
+				usage
+				exit 1
+			fi ;;
+	esac
 
 	if [[ ${project} =~ "everything" ]];then
 		tmp_str=${project%%:everything*}
@@ -1001,12 +1059,10 @@ function main() {
 		echo "error: the project name is not standard."
 		exit 1
 	fi
-	
+
 	work_path=${PWD}
 	pkglist=${pkglist//,/ }
 	arch_list=(aarch64 source x86_64)
-	need_modify_json=(create del_update_dir release)
-	need_modify_pkglist=(create del_pkg_rpm update)
 	json_file_name="${branch}-update.json"
 	json_file_path="${branch_path}/${json_file_name}"
 	csv_file_name="${branch}.csv"
