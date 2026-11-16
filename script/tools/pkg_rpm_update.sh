@@ -16,6 +16,11 @@
 #    Usage: bash pkg_rpm_update.sh "release" <project> <update_dir> <source_ip> <release_ip> <ssh_key> <pkglist>
 # --------------------------------------------------------------------------------------------------------------------
 
+REPO_JOBS=3	# 元数据并行 arch 数：三个 arch 正好一波，workers 由目标机核数分摊
+COPY_JOBS=4	# 下载/上传并行任务数
+SCP_TIMEOUT="${SCP_TIMEOUT:-3600}"
+case "${SCP_TIMEOUT}" in ''|0|*[!0-9]*) SCP_TIMEOUT=3600 ;; esac
+
 # [PROF] 打点：步骤/ssh/scp 耗时与退出汇总
 PROF="${PROF:-0}"		# 默认关闭
 PROF_LOG="${PROF_LOG:-${TMPDIR:-/tmp}/pkg_rpm_update.prof.log.$$}"
@@ -179,11 +184,35 @@ function ssh_cmd() {
 function update_repodata() {
 	local ip=$1
 	local repo_path=$2
+	local arch pid rc=0 tool cpus workers probe wopt=""
+	local -a pids=()
+	# 探测目标机的元数据工具与核数
+	probe=$(ssh_cmd ${ip} "command -v createrepo_c >/dev/null 2>&1 && echo createrepo_c || echo createrepo; nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 8")
+	tool=$(printf '%s\n' "${probe}" | sed -n '1p')
+	case "${tool}" in
+		createrepo|createrepo_c) : ;;
+		*) tool=createrepo ;;
+	esac
+	cpus=$(printf '%s\n' "${probe}" | sed -n '2p' | tr -cd '0-9')
+	[ -n "${cpus}" ] || cpus=8
+	workers=$(( cpus / REPO_JOBS ))
+	[ ${workers} -lt 4 ] && workers=4
+	[ ${workers} -gt 32 ] && workers=32
+	# --workers 只有 createrepo_c 支持，回退到经典 createrepo 时不能带
+	if ssh_cmd ${ip} "${tool} --help 2>&1 | grep -q -- --workers" y;then
+		wopt="--workers ${workers}"
+	fi
+	log_ts "[INFO] ${ip}:${repo_path} 重建元数据，${tool} ${wopt:-无并行}"
 	for arch in ${arch_list[@]}
 	do
-		cmd="cd ${repo_path} && rm -rf ${arch}/repodata ${arch}/.repodata && createrepo -d ${arch} --workers 32"
-		ssh_cmd ${ip} "${cmd}"
+		ssh_cmd ${ip} "cd ${repo_path} && ${tool} --update -d ${arch} ${wopt}" &
+		pids+=($!)
 	done
+	for pid in "${pids[@]}"
+	do
+		wait "${pid}" || rc=1
+	done
+	[ ${rc} -eq 0 ] || return 1
 }
 
 # install jq
@@ -193,8 +222,7 @@ function install_jq() {
 
 # install createrepo
 function install_createrepo() {
-	cmd="yum install -y createrepo &>/dev/null"
-	ssh_cmd ${source_ip} "${cmd}"
+	ssh_cmd ${source_ip} "if yum install -y createrepo_c >/dev/null 2>&1;then echo createrepo_c;else yum install -y createrepo >/dev/null 2>&1;echo createrepo;fi"
 }
 
 # Init json file
@@ -572,40 +600,98 @@ function check_update_rpm() {
 	fi
 }
 
+# 下载并上传单个 (软件包, 架构) 的 rpm
+function copy_one_pkg() {
+	local pkg=$1
+	local ar=$2
+	local rpm_dir="${project}-${ar}-${pkg}"
+	local i rc src base
+	for i in {1..5}
+	do
+		ccb download os_project=${project} packages=${pkg} architecture=${ar} -b all -s -d 2>/dev/null
+		rc=$?
+		if [ ${rc} -eq 0 ];then
+			break
+		fi
+		if [ ${i} -eq 5 ];then
+			echo "error: ccb download package:${pkg} arch:${ar} failed."
+			return 1
+		fi
+		echo "error: ccb download package:${pkg} arch:${ar} failed, will try again after backoff."
+		sleep $(( i * 2 ))	# 退避
+	done
+
+	if compgen -G "./${rpm_dir}/*.rpm" >/dev/null;then
+		ls ./${rpm_dir}/*.rpm | awk -F'/' '{print $NF}' > ${rpm_dir}_rpmlist
+	else
+		echo "[WARNING]: ${pkg} (${ar}) 没有下到任何 rpm，请确认该分支是否存在该软件包。" >&2
+		: > ${rpm_dir}_rpmlist
+	fi
+
+	# src.rpm 只上传一次
+	for src in ./${rpm_dir}/*.src.rpm
+	do
+		[ -e "${src}" ] || continue
+		base=$(basename "${src}")
+		if [ -d ".src_uploaded/${base}" ];then
+			rm -f "${src}"
+			continue
+		fi
+		mkdir -p .src_uploaded 2>/dev/null
+		if mkdir ".src_uploaded/${base}" 2>/dev/null;then
+			if ! scp -i ${ssh_key} ${ssh_str} "${src}" root@${source_ip}:${update_path}/source/Packages/;then
+				rmdir ".src_uploaded/${base}" 2>/dev/null	# 上传失败：放开标记，让另一个架构的任务补传
+				echo "error: upload ${base} failed."
+				return 1
+			fi
+		fi
+		rm -f "${src}"
+	done
+
+	if compgen -G "./${rpm_dir}/*.rpm" >/dev/null;then
+		if ! scp -i ${ssh_key} ${ssh_str} ./${rpm_dir}/*.rpm root@${source_ip}:${update_path}/${ar}/Packages/;then
+			echo "error: upload ${pkg} (${ar}) rpms failed."
+			return 1	# 保留 ${rpm_dir}，便于排查
+		fi
+	fi
+	rm -rf ${rpm_dir}
+	return 0
+}
+
 # Create UPDATE directory and add package binaries
 function copy_rpm() {
-	cmd="if [ ! -d ${update_path} ];then mkdir -p ${update_path} && cd ${update_path} && mkdir -p aarch64/Packages x86_64/Packages source/Packages && touch pkglist;fi"
+	local cmd="if [ ! -d ${update_path} ];then mkdir -p ${update_path} && cd ${update_path} && mkdir -p aarch64/Packages x86_64/Packages source/Packages;fi; touch ${update_path}/pkglist"
 	ssh_cmd ${source_ip} "${cmd}"
+	log_ts "[INFO] ${source_ip}:${update_path} 并发下载 ${COPY_JOBS} 路"
+	rm -rf .src_uploaded	# 上次运行中途失败留下的标记会让 src.rpm 被误判成已上传
 	rm -f pkglist
 	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${pkglist_file_path} ${work_path} || return 1
-	arch=(aarch64 x86_64)
+	local pkg ar pid n_fail=0
+	local -a pids=()
 	for pkg in ${pkglist[@]}
 	do
-		for ar in ${arch[@]}
+		for ar in aarch64 x86_64
 		do
-			rpm_dir="${project}-${ar}-${pkg}"
-			for i in {1..5}
+			while [ ${#pids[@]} -ge ${COPY_JOBS} ]
 			do
-				ccb download os_project=${project} packages=${pkg} architecture=${ar} -b all -s -d 2>/dev/null
-				if [ $? -ne 0 ];then
-					if [ ${i} -eq 5 ];then
-						echo "error: ccb download package:${pkg} failed."
-						exit 1
-					else
-						echo "error: ccb download package:${pkg} failed, will try again."
-					fi
-
-				else
-					break
-				fi
-
+				wait "${pids[0]}" || n_fail=$(( n_fail + 1 ))
+				pids=("${pids[@]:1}")
 			done
-			ls ${rpm_dir}/*.rpm | awk -F'/' '{print $NF}' > ${rpm_dir}_rpmlist
-			scp -i ${ssh_key} ${ssh_str} ./${rpm_dir}/*.src.rpm root@${source_ip}:${update_path}/source/Packages/ || return 1
-			rm -f ${rpm_dir}/*.src.rpm
-			scp -i ${ssh_key} ${ssh_str} ./${rpm_dir}/*.rpm root@${source_ip}:${update_path}/${ar}/Packages/ || return 1
-			rm -rf ${rpm_dir}
+			copy_one_pkg "${pkg}" "${ar}" &
+			pids+=($!)
 		done
+	done
+	for pid in "${pids[@]}"
+	do
+		wait "${pid}" || n_fail=$(( n_fail + 1 ))
+	done
+	rm -rf .src_uploaded
+	if [ ${n_fail} -ne 0 ];then
+		echo "error: ${n_fail} 个 (软件包,架构) 下载或上传失败，请检查上面的 error 输出。"
+		return 1
+	fi
+	for pkg in ${pkglist[@]}
+	do
 		echo ${pkg%%:*} >> pkglist
 	done
 	sort -u pkglist -o pkglist
@@ -820,7 +906,7 @@ function main() {
 	prof_init
 
 	install_jq
-	install_createrepo
+	install_createrepo >/dev/null	# 源端优先装 createrepo_c，装不上退回 createrepo
 	command -v jq >/dev/null 2>&1 || { echo "error: 运行机缺少 jq，请先安装"; exit 1; }
 	case "${action}" in
 		create)
