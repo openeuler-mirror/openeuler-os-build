@@ -24,6 +24,13 @@ case "${SCP_TIMEOUT}" in ''|0|*[!0-9]*) SCP_TIMEOUT=3600 ;; esac
 # 发布端 rsync 的 -e 参数
 RSYNC_SSH_OPT="-o BatchMode=yes -o StrictHostKeyChecking=yes -o LogLevel=ERROR -o ConnectTimeout=10"
 
+# 同一 update_dir 的互斥锁
+LOCK_TTL_MIN="${LOCK_TTL_MIN:-360}"	# 锁持有超过该分钟数视为残留
+FORCE_UNLOCK="${FORCE_UNLOCK:-0}"	# 只清锁，不执行动作
+SKIP_LOCK="${SKIP_LOCK:-1}"		# 默认禁用锁；Jenkins 并行构建时设 0 开启
+LOCK_PATH=""
+LOCK_DIR=""		# 本次运行要抢的锁目录
+
 # [PROF] 打点：步骤/ssh/scp 耗时与退出汇总
 PROF="${PROF:-0}"		# 默认关闭
 PROF_LOG="${PROF_LOG:-${TMPDIR:-/tmp}/pkg_rpm_update.prof.log.$$}"
@@ -613,18 +620,21 @@ function check_update_rpm() {
 	pkg_src_path="${update_path}/source/Packages"
 	pkg_x86_path="${update_path}/x86_64/Packages"
 	# 目录可能不存在或为空
-	ssh_cmd ${source_ip} "rm -f /tmp/update_arm_rpmlist /tmp/update_src_rpmlist /tmp/update_x86_rpmlist" >/dev/null 2>&1
-	cmd="if [ -d ${pkg_arm_path} ];then cd ${pkg_arm_path} && { ls *.rpm 2>/dev/null || true; }; fi > /tmp/update_arm_rpmlist; if [ -d ${pkg_src_path} ];then cd ${pkg_src_path} && { ls *.rpm 2>/dev/null || true; }; fi > /tmp/update_src_rpmlist; if [ -d ${pkg_x86_path} ];then cd ${pkg_x86_path} && { ls *.rpm 2>/dev/null || true; }; fi > /tmp/update_x86_rpmlist; true"
+	local tag=${update_path#/}
+	tag=${tag//\//_}
+	local arm_list="update_${tag}_arm_rpmlist" src_list="update_${tag}_src_rpmlist" x86_list="update_${tag}_x86_rpmlist"
+	ssh_cmd ${source_ip} "rm -f /tmp/${arm_list} /tmp/${src_list} /tmp/${x86_list}" y >/dev/null 2>&1
+	cmd="if [ -d ${pkg_arm_path} ];then cd ${pkg_arm_path} && { ls *.rpm 2>/dev/null || true; }; fi > /tmp/${arm_list}; if [ -d ${pkg_src_path} ];then cd ${pkg_src_path} && { ls *.rpm 2>/dev/null || true; }; fi > /tmp/${src_list}; if [ -d ${pkg_x86_path} ];then cd ${pkg_x86_path} && { ls *.rpm 2>/dev/null || true; }; fi > /tmp/${x86_list}; true"
 	ssh_cmd ${source_ip} "${cmd}"
-	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:/tmp/update_arm_rpmlist ${work_path} || return 1
-	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:/tmp/update_src_rpmlist ${work_path} || return 1
-	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:/tmp/update_x86_rpmlist ${work_path} || return 1
-	cmd="cd /tmp && rm -f update_arm_rpmlist update_src_rpmlist update_x86_rpmlist"
+	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:/tmp/${arm_list} ${work_path} || return 1
+	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:/tmp/${src_list} ${work_path} || return 1
+	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:/tmp/${x86_list} ${work_path} || return 1
+	cmd="cd /tmp && rm -f ${arm_list} ${src_list} ${x86_list}"
 	ssh_cmd ${source_ip} "${cmd}"
 
-	parse_data arm_rpmlist update_arm_rpmlist ${pkg_arm_path}
-	parse_data src_rpmlist update_src_rpmlist ${pkg_src_path}
-	parse_data x86_rpmlist update_x86_rpmlist ${pkg_x86_path}
+	parse_data arm_rpmlist ${arm_list} ${pkg_arm_path}
+	parse_data src_rpmlist ${src_list} ${pkg_src_path}
+	parse_data x86_rpmlist ${x86_list} ${pkg_x86_path}
 	if [[ ${action} != "del_pkg_rpm" ]] && [ ! -s arm_rpmlist ] && [ ! -s x86_rpmlist ];then
 		echo "[ERROR] 两个架构都没有下载到任何 rpm，请检查上面的 ccb 下载输出。"
 		rm -f arm_rpmlist src_rpmlist x86_rpmlist ${arm_list} ${src_list} ${x86_list} check_result
@@ -899,7 +909,65 @@ function ensure_agent(){
 	ssh-add "${ssh_key}" </dev/null >/dev/null 2>&1 || { cleanup_agent; return 1; }
 	return 0
 }
-trap 'cleanup_agent; prof_summary' EXIT
+# 同一 branch 同一时间只允许一个任务操作（不同 update_dir 也会串行）
+# 抢锁结果：ok / busy / 其他（ssh 失败）
+function try_lock(){
+	ssh_cmd ${source_ip} "if mkdir ${LOCK_DIR} 2>/dev/null;then echo \"\$(hostname):\$\$:\$(date +%s)\" > ${LOCK_DIR}/owner; echo ok;else echo busy;fi" y
+}
+# 读锁状态：fresh:owner / stale:owner（超过 TTL）/ noowner:owner（锁目录在但没有有效 owner）
+function lock_status(){
+	ssh_cmd ${source_ip} "o=\$(cat ${LOCK_DIR}/owner 2>/dev/null); ts=\${o##*:}; case \"\${ts}\" in ''|*[!0-9]*) echo \"noowner:\${o}\" ;; *) if [ \$(( (\$(date +%s) - ts) / 60 )) -ge ${LOCK_TTL_MIN} ];then echo \"stale:\${o}\";else echo \"fresh:\${o}\";fi ;; esac" y
+}
+function lock_branch(){
+	LOCK_DIR="${branch_path}/.lock"
+	local out owner
+	out=$(try_lock)
+	if [ "${out}" = "ok" ];then
+		LOCK_PATH="${LOCK_DIR}"
+		echo "[INFO] 已锁定 ${branch}"
+		return 0
+	fi
+	[ "${out}" = "busy" ] || { echo "error: 连接源端 ${source_ip} 失败，无法加锁"; return 1; }
+	out=$(lock_status)
+	# 抢锁与写 owner 之间有极短窗口：owner 缺失先等一下再看，仍缺失才按残留锁处理
+	if [ "${out}" != "${out#noowner:}" ];then
+		sleep 2
+		out=$(lock_status)
+	fi
+	case "${out}" in
+		stale:*|noowner:*)
+			owner="${out#*:}"
+			if [ "${out}" = "${out#noowner:}" ];then
+				echo "[WARN] 清理残留锁 ${LOCK_DIR}（owner=${owner}，持有超过 ${LOCK_TTL_MIN} 分钟）"
+			else
+				echo "[WARN] 清理残留锁 ${LOCK_DIR}（owner 缺失，持锁进程可能被强杀）"
+			fi
+			ssh_cmd ${source_ip} "rm -rf ${LOCK_DIR}" y >/dev/null 2>&1
+			out=$(try_lock)
+			[ "${out}" = "ok" ] && { LOCK_PATH="${LOCK_DIR}"; echo "[INFO] 已锁定 ${branch}"; return 0; }
+			echo "error: ${branch} 的锁刚被别人抢走，请稍后重试。"
+			return 1
+			;;
+		fresh:*)
+			owner="${out#fresh:}"
+			echo "error: ${branch} 正在被 ${owner} 操作，请稍后重试；确认无人在跑可设 FORCE_UNLOCK=1 清锁。"
+			return 1
+			;;
+		*)
+			echo "error: 读取 ${LOCK_DIR} 状态失败（源端 ${source_ip}），请检查网络后重试。"
+			return 1
+			;;
+	esac
+}
+
+function unlock_branch(){
+	[ -n "${LOCK_PATH}" ] || return 0
+	ssh_cmd ${source_ip} "rm -rf ${LOCK_PATH}" >/dev/null 2>&1
+}
+
+trap 'cleanup_agent; unlock_branch; prof_summary' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Publish all packages binaries
 function release_rpm(){
@@ -1072,6 +1140,14 @@ function main() {
 	pkglist_file_path="${update_path}/pkglist"
 	ssh_str="-o BatchMode=yes -o ServerAliveInterval=60 -o ServerAliveCountMax=3 -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 	prof_init
+	if [ "${FORCE_UNLOCK}" = "1" ];then
+		LOCK_PATH="${branch_path}/.lock"
+		unlock_branch
+		echo "[INFO] 已强制解锁 ${branch}"
+		exit 0
+	fi
+	# 默认不加锁（SKIP_LOCK=1）；Jenkins 并行构建时设 SKIP_LOCK=0
+	[ "${SKIP_LOCK}" = "1" ] || lock_branch || exit 1
 
 	install_jq
 	install_createrepo >/dev/null	# 源端优先装 createrepo_c，装不上退回 createrepo
