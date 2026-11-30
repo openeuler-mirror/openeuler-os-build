@@ -216,7 +216,7 @@ function update_repodata() {
 	log_ts "[INFO] ${ip}:${repo_path} 重建元数据，${tool} ${wopt:-无并行}"
 	for arch in ${arch_list[@]}
 	do
-		ssh_cmd ${ip} "cd ${repo_path} && ${tool} --update -d ${arch} ${wopt}" &
+		ssh_cmd ${ip} "cd ${repo_path} && if [ -d ${arch} ];then ${tool} --update -d ${arch} ${wopt};fi" &
 		pids+=($!)
 	done
 	for pid in "${pids[@]}"
@@ -498,7 +498,7 @@ function remove_published_rpm(){
 		while read -r name
 		do
 			[ -n "${name}" ] && published_src[${name}]=1
-		done <<< "$(ssh_cmd ${release_ip} "cd ${path} && { ls *.src.rpm 2>/dev/null || true; }")"
+		done <<< "$(ssh_cmd ${release_ip} "if [ -d ${path} ];then cd ${path} && { ls *.src.rpm 2>/dev/null || true; }; fi")"
 	done
 
 	for ar in aarch64 x86_64
@@ -508,7 +508,7 @@ function remove_published_rpm(){
 			while read -r name
 			do
 				[ -n "${name}" ] && published_bin[${name}]=1
-			done <<< "$(ssh_cmd ${release_ip} "cd ${path}/${ar}/Packages && { ls *.rpm 2>/dev/null || true; }")"
+			done <<< "$(ssh_cmd ${release_ip} "if [ -d ${path}/${ar}/Packages ];then cd ${path}/${ar}/Packages && { ls *.rpm 2>/dev/null || true; }; fi")"
 		done
 	done
 
@@ -1096,6 +1096,11 @@ function main() {
 	if [[ ${project} =~ "everything" ]];then
 		tmp_str=${project%%:everything*}
 		branch=${tmp_str%%-everything*}
+		branch=${branch##*:}	# 兼容 64kb:openEuler-xxx:everything 这类带工程前缀的写法
+		# 64kb 工程沿用历史独立仓库：openEuler-22.03-LTS-64kb（去掉 SPx 后加 -64kb）
+		if [ "${project%%:*}" = "64kb" ];then
+			branch="${branch%-SP*}-64kb"
+		fi
 		branch_path="/repo/openeuler/repo.openeuler.org/${branch}"
 		update_path="${branch_path}/${update_dir}"
 		backup_path="${branch_path}/update"
