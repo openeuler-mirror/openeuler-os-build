@@ -132,6 +132,7 @@ def upload_file(source_dir):
         log.info("upload file succeed")
     else:
         log.error("upload file failed")
+        sys.exit(1)
 
 
 job_url, file_name = build_jenkins_job()
