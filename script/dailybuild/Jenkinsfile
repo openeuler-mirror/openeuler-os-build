@@ -68,7 +68,7 @@ ENDOFFILE
                         error("BUILD_TYPE 未配置！请在 Jenkins Job → 配置 → 'This project is parameterized' 中添加 Choice Parameter: incremental, full")
                     }
                     echo "PROJECT_NAME = ${params.PROJECT_NAME}"
-                    echo "CCB_PROJECT_NAME = ${params.get('CCB_PROJECT_NAME', '') ?: '(未设置，默认使用 PROJECT_NAME)'}"
+                    echo "CCB_PROJECT_NAME = ${params.CCB_PROJECT_NAME ?: '(未设置，默认使用 PROJECT_NAME)'}"
                     echo "BUILD_TYPE = ${params.BUILD_TYPE}"
                 }
             }
@@ -78,7 +78,7 @@ ENDOFFILE
         // Step 2: 触发并等待 everything 工程构建
         // ============================================
         stage('触发并等待everything工程构建') {
-            when { expression { !params.get('SKIP_EVERYTHING', false) } }
+            when { expression { !params.SKIP_EVERYTHING } }
             steps {
                 catchError(buildResult: null, stageResult: 'UNSTABLE') {
                     script {
@@ -90,7 +90,7 @@ ENDOFFILE
                         echo "构建已触发, build_ids: ${buildIds.join(',')}"
 
                         echo "========== 监控 ${project} =========="
-                        if (!waitForBuild(buildIds: buildIds, project: project, pollInterval: 10, timeoutMinutes: params.get('EVERYTHING_TIMEOUT', '480').toInteger())) {
+                        if (!waitForBuild(buildIds: buildIds, project: project, pollInterval: 10, timeoutMinutes: (params.EVERYTHING_TIMEOUT ?: '480').toInteger())) {
                             echo "⚠️ everything工程构建未成功完成，继续下一步"
                             error("构建未成功完成")
                         }
@@ -104,7 +104,7 @@ ENDOFFILE
         // Step 3: 构建 kernel_64k（everything 完成后）
         // ============================================
         stage('构建kernel_64k') {
-            when { expression { !params.get('SKIP_64k', false) } }
+            when { expression { !params.SKIP_64k } }
             steps {
                 catchError(buildResult: null, stageResult: 'UNSTABLE') {
                     echo "========== 触发 ${params.PROJECT_NAME}-EBS-kernel_64k =========="
@@ -122,7 +122,7 @@ ENDOFFILE
         // Step 4: 触发 epol 工程 & 制作ISO镜像（并行）
         // ============================================
         stage('触发epol工程 & 制作ISO镜像') {
-            when { expression { !params.get('SKIP_EPOL', false) || !params.get('SKIP_ISO', false) } }
+            when { expression { !params.SKIP_EPOL || !params.SKIP_ISO } }
             steps {
                 script {
                     def project = "${ccbProjectName()}:epol"
@@ -130,7 +130,7 @@ ENDOFFILE
 
                     parallel(
                         '触发epol工程构建': {
-                            if (params.get('SKIP_EPOL', false)) {
+                            if (params.SKIP_EPOL) {
                                 echo "跳过 epol 工程构建"
                             } else {
                                 def buildIds = triggerBuild(project: project, buildType: params.BUILD_TYPE)
@@ -139,7 +139,7 @@ ENDOFFILE
                             }
                         },
                         '触发ISO构建': {
-                            if (params.get('SKIP_ISO', false)) {
+                            if (params.SKIP_ISO) {
                                 echo "跳过 ISO 镜像构建"
                             } else {
                                 build(
@@ -159,14 +159,14 @@ ENDOFFILE
         // Step 5: 监控 epol 工程
         // ============================================
         stage('等待epol工程构建完成') {
-            when { expression { !params.get('SKIP_EPOL', false) } }
+            when { expression { !params.SKIP_EPOL } }
             steps {
                 catchError(buildResult: null, stageResult: 'UNSTABLE') {
                     script {
                         def buildIds = env.BUILD_IDS_2.split(',')
                         def project = "${ccbProjectName()}:epol"
                         echo "========== 监控 ${project} =========="
-                        if (!waitForBuild(buildIds: buildIds, project: project, pollInterval: 10, timeoutMinutes: params.get('EPOL_TIMEOUT', '360').toInteger())) {
+                        if (!waitForBuild(buildIds: buildIds, project: project, pollInterval: 10, timeoutMinutes: (params.EPOL_TIMEOUT ?: '360').toInteger())) {
                             echo "⚠️ epol工程构建未成功完成，继续下一步"
                             error("构建未成功完成")
                         }
@@ -180,7 +180,7 @@ ENDOFFILE
         // Step 6: 触发 make_iso
         // ============================================
         stage('制作其他镜像') {
-            when { expression { !params.get('SKIP_OTHER', false) } }
+            when { expression { !params.SKIP_OTHER } }
             steps {
                 script {
                     echo "========== 触发 ${params.PROJECT_NAME}-EBS-OTHER 流水线 =========="
@@ -198,12 +198,12 @@ ENDOFFILE
         // Step 7: 触发 openQA 测试（超时时间可配置）
         // ============================================
         stage('执行openQA测试') {
-            when { expression { !params.get('SKIP_TEST', false) } }
+            when { expression { !params.SKIP_TEST } }
             steps {
                 catchError(buildResult: null, stageResult: 'UNSTABLE') {
                     script {
                         // 超时时间在 Jenkins Job → 配置 → 参数化构建中设置: OPENQA_TIMEOUT (String, 单位分钟)
-                        def testTimeout = params.get('OPENQA_TIMEOUT', '240').toInteger()
+                        def testTimeout = (params.OPENQA_TIMEOUT ?: '240').toInteger()
                         def testPrefix = params.PROJECT_NAME.replaceFirst('openEuler-', 'openEuler_product_').replaceAll('-', '_')
                         def testJobs = [
                             "../openEuler-QA/${testPrefix}_netinst_repo",
@@ -276,7 +276,7 @@ ENDOFFILE
 // 优先使用 CCB_PROJECT_NAME，未配置或为空时回退到 PROJECT_NAME
 // ============================================================
 def ccbProjectName() {
-    def name = params.get('CCB_PROJECT_NAME', '')
+    def name = params.CCB_PROJECT_NAME
     return name?.trim() ? name.trim() : params.PROJECT_NAME
 }
 
