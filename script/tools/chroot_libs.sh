@@ -1,15 +1,59 @@
 #!/bin/bash
 # yum_conf
 
+root_path="/usr1/openeuler"
+lock_file="/var/lock/openeuler-os-build.lock"
+
+# root_path is shared by all jobs on this machine, hold a lock so that two
+# builds never remove or mount over the same directory
+function chroot_lock()
+{
+	mkdir -p "$(dirname ${lock_file})"
+	exec 9>"${lock_file}"
+	if ! flock -n 9;then
+		echo "[ERROR] another build is running on this machine. [lock]:${lock_file}"
+		exit 1
+	fi
+}
+
+# unmount the directories bind mounted by chroot_init, they are left behind
+# when the previous build was killed before chroot_clean
+function chroot_umount()
+{
+	local target
+	for target in dev/pts dev/shm dev proc sys
+	do
+		mountpoint -q "${root_path}/${target}" || continue
+		# sysfs and procfs do not support forced unmount, use lazy unmount
+		if ! umount -l "${root_path}/${target}";then
+			echo "[ERROR] umount ${root_path}/${target} failed."
+			return 1
+		fi
+	done
+	return 0
+}
+
 function chroot_init()
 {
-	root_path="/usr1/openeuler"
+	chroot_lock
+
+	# the leftover mounts must be removed first, otherwise the rm -rf below
+	# would walk into the host /dev, /proc and /sys
 	if [ -d ${root_path} ];then
-		rm -rf ${root_path}
+		chroot_umount || exit 1
+		# --one-file-system: never cross into a mount point
+		rm -rf --one-file-system ${root_path}
 	fi
 	mkdir -p ${root_path}
+
+	# clean up the mounts even if the build is aborted
+	trap chroot_clean EXIT
 	
 	yum install lsof -y
+	if ! command -v lsof > /dev/null;then
+		echo "[ERROR] lsof not found, please install it before building."
+		exit 1
+	fi
 	yum install -c ${yum_conf} --installroot=${root_path} -y pigz expect wget bash \
 		vim grep patch tar gzip bzip2 openssh-clients yum perl createrepo_c \
 		dnf-utils git -x glibc32
@@ -58,17 +102,22 @@ DEVLIST
 
 function chroot_clean()
 {
-	if [ -d "${root_path}" ];then
-		for openeuler_pid in $(lsof | grep "${root_path}" | awk '{print $2}')
-		do
-			kill -9 "${openeuler_pid}"
-		done
-		umount -f "${root_path}/proc"
-		umount -f "${root_path}/sys"
-		umount -f "${root_path}/dev/pts"
-		umount -f "${root_path}/dev"
-		rm -rf ${root_path}
+	if [ ! -d "${root_path}" ];then
+		return 0
 	fi
+
+	for openeuler_pid in $(lsof 2>/dev/null | grep "${root_path}" | awk '{print $2}')
+	do
+		kill -9 "${openeuler_pid}"
+	done
+
+	# never rm -rf while something below root_path is still mounted
+	if ! chroot_umount;then
+		echo "[ERROR] clean ${root_path} failed, please check:"
+		mount | grep "${root_path}"
+		return 1
+	fi
+	rm -rf --one-file-system ${root_path}
 }
 
 function chroot_run()
