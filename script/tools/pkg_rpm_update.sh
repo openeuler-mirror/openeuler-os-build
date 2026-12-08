@@ -445,6 +445,14 @@ function handle_64k_rpms() {
 	rm -rf ${sp4_64k_dir}
 }
 
+# csv_del_pkg <基础包名>：删掉 csv 中该基础包的所有行
+# 用 awk 按首字段的“冒号前部分”精确比较，同时清掉历史遗留的“包名:子包名”键，避免叠加成多行
+function csv_del_pkg() {
+	local key=$1 tmp="${csv_file_name}.tmp"
+	awk -F',' -v k="${key}" '{ b=$1; sub(/:.*/, "", b); if (b != k) print }' \
+		"${csv_file_name}" > "${tmp}" && mv -f "${tmp}" "${csv_file_name}"
+}
+
 # save pkg rpm info file
 function save_csv_file() {
 	local suffix="$1"
@@ -456,32 +464,42 @@ function save_csv_file() {
 	ssh_cmd ${source_ip} "${cmd}"
 	rm -f ${csv_file_name}
 	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${csv_file_path} ${work_path} || return 1
+	# 远端文件可能带 CR，先统一行尾，否则删旧行会匹配不到
+	sed -i 's/\r$//' ${csv_file_name} 2>/dev/null
 
 	if [[ ${action} == "update" ]] || [[ ${action} == "create" ]];then
 		declare -A pkg_rpms_map
 		for pkg in ${pkglist[@]}
 		do
+			# 兜底归一：全角冒号/CR 会让整串被当成包名写进 csv（看起来像乱码）
+			pkg=${pkg//：/:}
+			pkg=${pkg%$'\r'}
 			base_pkg=${pkg%%:*}
-			rpms=$(cat ${project}-aarch64-${pkg}_rpmlist ${project}-x86_64-${pkg}_rpmlist 2>/dev/null | sort | uniq)
-			if [[ -n "${pkg_rpms_map[$base_pkg]}" ]];then
-				pkg_rpms_map[$base_pkg]="${pkg_rpms_map[$base_pkg]} ${rpms}"
-			else
-				pkg_rpms_map[$base_pkg]="${rpms}"
+			[ -n "${base_pkg}" ] || continue
+			rpms=$(cat ${project}-aarch64-${pkg}_rpmlist ${project}-x86_64-${pkg}_rpmlist 2>/dev/null | tr -d '\r')
+			# 兼容只按基础包名落 rpmlist 的情况（ccb 返回目录名与传入名不一致时）
+			if [ -z "${rpms}" ] && [ "${pkg}" != "${base_pkg}" ];then
+				rpms=$(cat ${project}-aarch64-${base_pkg}_rpmlist ${project}-x86_64-${base_pkg}_rpmlist 2>/dev/null | tr -d '\r')
 			fi
+			pkg_rpms_map[$base_pkg]="${pkg_rpms_map[$base_pkg]:-} ${rpms}"
 		done
 		for base_pkg in ${!pkg_rpms_map[@]}
 		do
-			sed -i "/^${base_pkg//./\\.},/d" ${csv_file_name}
-			rpms=$(echo ${pkg_rpms_map[$base_pkg]} | tr ' ' '\n' | sort -u | tr '\n' ' ')
-			line="${base_pkg},${rpms}"
-			echo ${line} >> ${csv_file_name}
+			csv_del_pkg "${base_pkg}"
+			# 同一基础包的多个子包合并成一行：去空行、去重、按 rpm 名排序
+			rpms=$(echo ${pkg_rpms_map[$base_pkg]} | tr ' ' '\n' | sed '/^$/d' | sort -u | tr '\n' ' ')
+			line="${base_pkg},${rpms% }"
+			echo "${line}" >> ${csv_file_name}
 		done
 		unset pkg_rpms_map
 	else
 		for pkg in ${pkglist[@]}
 		do
+			pkg=${pkg//：/:}
+			pkg=${pkg%$'\r'}
 			pkg_name=${pkg%%:*}
-			sed -i "/^${pkg_name//./\\.},/d" ${csv_file_name}
+			[ -n "${pkg_name}" ] || continue
+			csv_del_pkg "${pkg_name}"
 		done
 	fi
 	scp -i ${ssh_key} ${ssh_str} ${csv_file_name} root@${source_ip}:${csv_file_path} || return 1
@@ -787,7 +805,8 @@ function del_pkg_rpm() {
 	local pkg pkg_name name expr rpms cmd
 	for pkg in ${pkglist[@]}
 	do
-		rpms=$(grep "^${pkg}," ${csv_file_name} | awk -F',' '{print $NF}')
+		pkg_name=${pkg%%:*}
+		rpms=$(grep "^${pkg_name}," ${csv_file_name} | awk -F',' '{print $NF}')
 		[ -n "${rpms}" ] || continue
 		# 每个包拼一条 find 表达式
 		expr=$(build_find_expr ${rpms[@]}) || return 1
@@ -1012,11 +1031,13 @@ function release_rpm(){
 	scp -i ${ssh_key} ${ssh_str} root@${source_ip}:${csv_file_path} ${work_path} || return 1
 	for pkg in ${pkglist[@]}
 	do
-		if ! grep -qxF "${pkg}" pkglist;then
+		# csv 与远端 pkglist 都按基础包名记录，带子包后缀的入参要按基础包名查
+		name=${pkg%%:*}
+		if ! grep -qxF "${name}" pkglist;then
 			echo "warning: not find package:${pkg} in ${update_path} directory."
 			continue
 		fi
-		for name in $(grep "^${pkg}," ${csv_file_name} | awk -F',' '{print $NF}')
+		for name in $(grep "^${pkg%%:*}," ${csv_file_name} | awk -F',' '{print $NF}')
 		do
 			all_names+=("${name}")
 		done
@@ -1135,6 +1156,9 @@ function main() {
 
 	work_path=${PWD}
 	pkglist=${pkglist//,/ }
+	# 包名归一：全角冒号按半角处理，去掉 CR 和多余空白，避免整串名字进 csv
+	pkglist=${pkglist//：/:}
+	pkglist=${pkglist//$'\r'/}
 	arch_list=(aarch64 source x86_64)
 	json_file_name="${branch}-update.json"
 	json_file_path="${branch_path}/${json_file_name}"
