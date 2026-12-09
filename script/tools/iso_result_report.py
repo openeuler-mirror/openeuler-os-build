@@ -154,8 +154,9 @@ def check_make_iso_output(subjob_url_list, short_list, file_msg):
             if str_:
                 for s in output.split('\n'):
                     tmp = {}
-                    if "requires" in s:
-                        bin_rpm = re.search('package (.*)requires', s).group(1).rsplit('-', 2)[0]
+                    package_match = re.search(r'\bpackage\s+(\S+)(?:\s+from\s+\S+)?\s+requires\b', s)
+                    if package_match:
+                        bin_rpm = package_match.group(1).rsplit('-', 2)[0]
                     elif "needed by" in s:
                         bin_rpm = s.split("needed by")[1].rsplit('-', 2)[0]
                     elif "obsoletes" in s and "provided by" in s:
